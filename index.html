@@ -24,7 +24,7 @@
             margin: 10px 0;
             font-weight: bold;
         }
-        .location-controls {
+        .location-controls, .madhab-controls {
             margin: 15px 0;
         }
         .location-btn {
@@ -36,6 +36,14 @@
             margin: 5px;
             cursor: pointer;
             font-size: 16px;
+        }
+        .madhab-select {
+            padding: 8px 12px;
+            border-radius: 5px;
+            border: 1px solid #ccc;
+            font-size: 14px;
+            background: white;
+            color: #2c3e50;
         }
         #location-input {
             padding: 10px;
@@ -129,7 +137,7 @@
                 <div class="btn-arabic">(التعريف التلقائي)</div>
             </button>
             <div>
-                <input type="text" id="location-input" placeholder="Ville ou code postal (ex: Paris ou 75001)">
+                <input type="text" id="location-input" placeholder="Ville ou code postal (ex: Béziers ou 34500)">
                 <div class="input-hint">Accepte les noms de villes ou codes postaux mondiaux</div>
                 <button class="location-btn search-btn" onclick="searchLocation()">
                     🔍 Rechercher
@@ -137,8 +145,16 @@
                 </button>
             </div>
         </div>
+
+        <div class="madhab-controls">
+            <label for="asr-school"><strong>Calcul Asr (ombre) :</strong></label>
+            <select id="asr-school" class="madhab-select" onchange="recalculateCurrent()">
+                <option value="standard" selected>Standard (Ombre = h + L midi)</option>
+                <option value="hanafi">Hanafite (Ombre = 2h + L midi)</option>
+            </select>
+        </div>
         
-        <div id="location-info">Paris, France (48.8566°N, 2.3522°E) | Fuseau: Europe/Paris</div>
+        <div id="location-info">Béziers, France (43.3442°N, 3.2158°E) | Fuseau: Europe/Paris</div>
         <div class="loading" id="loading">Chargement...</div>
     </div>
 
@@ -156,6 +172,7 @@
     <div class="prayer-card">
         <div class="prayer-name">Asr <span class="prayer-arabic">(العصر)</span></div>
         <div class="prayer-time" id="asr">--:--</div>
+        <div class="time-range" id="asr-shadow-info">Ombre gnomon 1 m : -- m</div>
     </div>
 
     <div class="prayer-card">
@@ -172,16 +189,15 @@
     <div class="footer">Fait par Chahlal Mohammed</div>
 
     <script>
-        // Configuration par défaut (Paris)
+        // Configuration par défaut (Béziers)
         let currentLocation = {
-            lat: 48.8566,
-            lng: 2.3522,
-            name: "Paris, France",
+            lat: 43.3442,
+            lng: 3.2158,
+            name: "Béziers, France",
             timezone: "Europe/Paris",
             countryCode: "FR"
         };
 
-        // Base de données des fuseaux horaires par pays (250+ pays)
         const countryTimezones = {
             "FR": "Europe/Paris",
             "MA": "Africa/Casablanca",
@@ -197,11 +213,9 @@
             "TN": "Africa/Tunis",
             "TR": "Europe/Istanbul",
             "SA": "Asia/Riyadh",
-            "EG": "Africa/Cairo",
-            // ... Ajoutez d'autres pays au besoin
+            "EG": "Africa/Cairo"
         };
 
-        // Afficher la date du jour
         function updateCurrentDate() {
             const now = new Date();
             const options = { 
@@ -213,7 +227,6 @@
             };
             document.getElementById('current-date').textContent = now.toLocaleDateString('fr-FR', options);
             
-            // Afficher la date Hijri
             const hijriDate = new Intl.DateTimeFormat('fr-TN-u-ca-islamic', {
                 day: 'numeric',
                 month: 'long',
@@ -222,15 +235,12 @@
             document.getElementById('hijri-date').textContent = hijriDate + " (Hijri)";
         }
 
-        // Fonction principale pour obtenir le fuseau horaire
         async function getTimezoneAndCountry(lat, lng) {
             try {
-                // 1. Géocodage inverse pour obtenir le pays
                 const geoResponse = await fetch(`https://nominatim.openstreetmap.org/reverse?format=json&lat=${lat}&lon=${lng}`);
                 const geoData = await geoResponse.json();
                 const countryCode = geoData.address?.country_code?.toUpperCase() || "FR";
                 
-                // 2. Essai avec l'API GeoNames (votre compte)
                 try {
                     const tzResponse = await fetch(`https://secure.geonames.org/timezoneJSON?lat=${lat}&lng=${lng}&username=sidilahcen`);
                     const tzData = await tzResponse.json();
@@ -253,7 +263,54 @@
             }
         }
 
-        // Calcul des heures de prière
+        /**
+         * Calcule l'heure d'Asr selon la règle de l'ombre :
+         * ombre = facteur * h + L_midi
+         * où L_midi = h / tan(altitude_midi)
+         */
+        function calculateAsrByShadow(date, lat, lng, solarNoon, sunset, school = "standard") {
+            const factor = school === "hanafi" ? 2 : 1;
+            const noonPos = SunCalc.getPosition(solarNoon, lat, lng);
+            const noonAlt = Math.max(noonPos.altitude, 0.01);
+
+            // Pour un gnomon de hauteur h = 1 m :
+            // ombre_midi = 1 / tan(noonAlt)
+            const shadowNoon = 1 / Math.tan(noonAlt);
+            const targetShadow = factor + shadowNoon;
+
+            // Altitude solaire cible : tan(alt_cible) = 1 / targetShadow
+            const targetAltitude = Math.atan(1 / targetShadow);
+
+            // Recherche par pas d'une minute entre midi solaire et le coucher du soleil
+            const stepMs = 60 * 1000;
+            let prevTime = new Date(solarNoon.getTime());
+            let prevAlt = noonPos.altitude;
+
+            for (let t = solarNoon.getTime() + stepMs; t <= sunset.getTime(); t += stepMs) {
+                const currTime = new Date(t);
+                const currAlt = SunCalc.getPosition(currTime, lat, lng).altitude;
+
+                if (prevAlt >= targetAltitude && currAlt <= targetAltitude) {
+                    const ratio = (prevAlt - targetAltitude) / (prevAlt - currAlt || 1);
+                    const exactTime = new Date(prevTime.getTime() + ratio * stepMs);
+                    return {
+                        time: exactTime,
+                        shadowNoon: shadowNoon,
+                        targetShadow: targetShadow
+                    };
+                }
+
+                prevTime = currTime;
+                prevAlt = currAlt;
+            }
+
+            return {
+                time: sunset,
+                shadowNoon: shadowNoon,
+                targetShadow: targetShadow
+            };
+        }
+
         async function calculatePrayerTimes(lat, lng, name) {
             document.getElementById('loading').style.display = 'block';
             
@@ -267,17 +324,16 @@
                     `${name} (${lat.toFixed(4)}°N, ${lng.toFixed(4)}°E) | Fuseau: ${timezone}`;
             }
 
-            updateCurrentDate(); // Mettre à jour la date avec le bon fuseau horaire
+            updateCurrentDate();
             
             const date = new Date();
             const times = SunCalc.getTimes(date, lat, lng);
+            const school = document.getElementById('asr-school').value;
             
-            // Calcul des heures
             const fajrStart = SunCalc.getTimes(date, lat, lng, 12).nauticalDawn;
             const fajrEnd = SunCalc.getTimes(date, lat, lng, 6).dawn;
             const dhuhrTime = addMinutes(times.solarNoon, 2);
-            const asrBaseTime = new Date(dhuhrTime.getTime() + (times.sunset.getTime() - dhuhrTime.getTime()) * 0.5);
-            const asrTime = addMinutes(asrBaseTime, 20);
+            const asrResult = calculateAsrByShadow(date, lat, lng, times.solarNoon, times.sunset, school);
             const maghribTime = addMinutes(times.sunset, 3);
             const ishaTime = SunCalc.getTimes(date, lat, lng, 12).nauticalDusk;
             
@@ -285,13 +341,18 @@
                 fajrStart: fajrStart,
                 fajrEnd: fajrEnd,
                 dhuhr: dhuhrTime,
-                asr: asrTime,
+                asr: asrResult.time,
+                shadowNoon: asrResult.shadowNoon,
+                targetShadow: asrResult.targetShadow,
                 maghrib: maghribTime,
                 isha: ishaTime
             });
         }
 
-        // Fonctions utilitaires
+        function recalculateCurrent() {
+            calculatePrayerTimes(currentLocation.lat, currentLocation.lng, currentLocation.name);
+        }
+
         function addMinutes(date, minutes) {
             return new Date(date.getTime() + minutes * 60000);
         }
@@ -313,13 +374,14 @@
             document.getElementById('fajr-end').textContent = format(times.fajrEnd);
             document.getElementById('dhuhr').textContent = format(times.dhuhr);
             document.getElementById('asr').textContent = format(times.asr);
+            document.getElementById('asr-shadow-info').textContent =
+                `Gnomon 1 m : ombre midi ${times.shadowNoon.toFixed(2)} m → Asr à ${times.targetShadow.toFixed(2)} m`;
             document.getElementById('maghrib').textContent = format(times.maghrib);
             document.getElementById('isha').textContent = format(times.isha);
             
             document.getElementById('loading').style.display = 'none';
         }
 
-        // Géolocalisation automatique
         async function getLocation() {
             if (navigator.geolocation) {
                 document.getElementById('loading').style.display = 'block';
@@ -340,7 +402,7 @@
                     error => {
                         console.error("Erreur géolocalisation:", error);
                         document.getElementById('loading').style.display = 'none';
-                        alert("Localisation non disponible. Utilisation de Paris par défaut.");
+                        alert("Localisation non disponible. Utilisation de Béziers par défaut.");
                         calculatePrayerTimes(currentLocation.lat, currentLocation.lng);
                     }
                 );
@@ -349,7 +411,6 @@
             }
         }
 
-        // Recherche par ville ou code postal
         async function searchLocation() {
             const query = document.getElementById('location-input').value.trim();
             if (!query) return;
@@ -377,7 +438,6 @@
             }
         }
 
-        // Initialisation
         document.addEventListener('DOMContentLoaded', () => {
             updateCurrentDate();
             calculatePrayerTimes(currentLocation.lat, currentLocation.lng);
